@@ -456,7 +456,7 @@ class KoboSyncApp(ctk.CTk):
     def _simple_flatten(self, data: Dict[str, Any], parent_key: str = '') -> Dict[str, Any]:
         """
         Flatten a dictionary without interpreting / as separator.
-        Only handles actual nested dicts and lists.
+        Handles arrays with index notation like Actividades[0].field
         """
         items = {}
         for k, v in data.items():
@@ -467,8 +467,13 @@ class KoboSyncApp(ctk.CTk):
                 # Recursively flatten nested dicts
                 items.update(self._simple_flatten(v, new_key))
             elif isinstance(v, list):
-                # For lists, just store as is (we'll handle editing differently)
-                items[new_key] = v
+                # For arrays, flatten each element with index notation
+                for i, item in enumerate(v):
+                    if isinstance(item, dict):
+                        # Flatten the dict inside the array
+                        items.update(self._simple_flatten(item, f"{new_key}[{i}]"))
+                    else:
+                        items[f"{new_key}[{i}]"] = item
             else:
                 items[new_key] = v
         return items
@@ -506,6 +511,7 @@ class KoboSyncApp(ctk.CTk):
         """
         Replace values directly in JSON string without parsing.
         This preserves ALL original content and structure.
+        Handles both regular fields and fields inside arrays.
         """
         import re
         
@@ -515,20 +521,25 @@ class KoboSyncApp(ctk.CTk):
         result = json_string
         
         for key_path, new_value in changes.items():
-            # The key in MongoDB data has / like "Ingreso/Kilometros_Horometro"
-            # In JSON it's stored as the full key
-            
             # Get the original value from flat_fields to do exact replacement
             original_value = self.flat_fields.get(key_path, None)
             if original_value is None:
                 continue
             
-            # Escape special regex characters in original value
+            # Check if this is an array field (contains [n])
+            if '[' in key_path:
+                # For array fields like "Actividades[0].Actividades/Field"
+                # Extract just the field name after the last dot
+                parts = key_path.split('.')
+                json_key = parts[-1] if len(parts) > 1 else key_path
+            else:
+                json_key = key_path
+            
+            # Escape special regex characters
             original_escaped = re.escape(str(original_value))
             
-            # Pattern: "key": "old_value" or "key": old_value (for numbers without quotes)
-            # For string values
-            pattern_str = rf'("{re.escape(key_path)}":\s*"){original_escaped}(")'
+            # Pattern: "key": "old_value" for string values
+            pattern_str = rf'("{re.escape(json_key)}":\s*"){original_escaped}(")'
             replacement_str = rf'\g<1>{new_value}\g<2>'
             result_new = re.sub(pattern_str, replacement_str, result, count=1)
             
@@ -536,7 +547,7 @@ class KoboSyncApp(ctk.CTk):
                 result = result_new
             else:
                 # Try number pattern (no quotes around value)
-                pattern_num = rf'("{re.escape(key_path)}":\s*){original_escaped}([,\}}])'
+                pattern_num = rf'("{re.escape(json_key)}":\s*){original_escaped}([,\}}\]])'
                 replacement_num = rf'\g<1>{new_value}\g<2>'
                 result = re.sub(pattern_num, replacement_num, result, count=1)
         
@@ -546,6 +557,7 @@ class KoboSyncApp(ctk.CTk):
         """
         Replace values directly in XML string without parsing.
         This preserves ALL original content and structure.
+        Handles both regular fields and fields inside arrays.
         """
         import re
         
@@ -555,15 +567,16 @@ class KoboSyncApp(ctk.CTk):
         result = xml_string
         
         for key_path, new_value in changes.items():
-            # The key is like "Ingreso/Kilometros_Horometro"
-            # In XML the tag is the last part after the last /
-            parts = key_path.replace('.', '/').split('/')
-            tag_name = parts[-1]  # Get "Kilometros_Horometro"
-            
             # Get the original value to do exact replacement
             original_value = self.flat_fields.get(key_path, None)
             if original_value is None:
                 continue
+            
+            # Remove array index notation [n] and get just the field name
+            # "Actividades[0].Actividades/Field" -> get "Field"
+            clean_path = re.sub(r'\[\d+\]', '', key_path)  # Remove [n]
+            parts = clean_path.replace('.', '/').split('/')
+            tag_name = parts[-1]  # Get the last part as tag name
             
             # Pattern: <TagName>old_value</TagName>
             original_escaped = re.escape(str(original_value))
@@ -698,9 +711,13 @@ class KoboSyncApp(ctk.CTk):
             results = []
             
             # 1. Update MongoDB - uses $set which only updates specific values
+            # Convert array notation [n] to MongoDB dot notation .n.
             mongo_updates = {}
             for key, value in self.modified_fields.items():
-                mongo_updates[key] = value
+                # Convert "Actividades[0].Actividades/Field" to "Actividades.0.Actividades/Field"
+                import re
+                mongo_key = re.sub(r'\[(\d+)\]', r'.\1', key)
+                mongo_updates[mongo_key] = value
             
             success, msg = self.mongo_handler.update_document(
                 self.current_id, 
